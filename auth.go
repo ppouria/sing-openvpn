@@ -41,6 +41,7 @@ type clientAuthenticationSession struct {
 	pendingChallenge            *pendingChallengeState
 	staged                      stagedCredentials
 	sentInteractiveCredentials  bool
+	sentUsername                string
 	previousAuthenticationError string
 	closed                      bool
 }
@@ -57,14 +58,24 @@ type stagedCredentials struct {
 	password    string
 }
 
+// Upstream key_method_2_write (ssl.c) purges auth_user_pass right after
+// writing it when --auth-nocache is set, so the next key exchange queries the
+// credentials again, and keeps the user name in auth_token for a token pushed
+// later.
 func (c *tlsClient) sessionCredentials(useActiveAuthToken bool) (string, string) {
 	staged := c.authentication.loadStagedCredentials()
+	if c.options.Authentication.NoCache {
+		c.authentication.purgeStagedCredentials()
+	}
 	if useActiveAuthToken {
-		username, password, defined := resolveAuthTokenCredentials(c.options.Authentication, c.tunnel.snapshot(), staged.username)
+		username, password, defined := resolveAuthTokenCredentials(c.options.Authentication, c.tunnel.snapshot(), c.authentication.authTokenFallbackUsername(staged))
 		if defined {
 			return c.authentication.noteSentCredentials(username, password, false)
 		}
 	}
+	c.authentication.access.Lock()
+	c.authentication.sentUsername = staged.username
+	c.authentication.access.Unlock()
 	return c.authentication.noteSentCredentials(staged.username, staged.password, staged.interactive)
 }
 
@@ -75,10 +86,25 @@ func (a *clientAuthenticationSession) noteSentCredentials(username string, passw
 	return username, password
 }
 
+func (a *clientAuthenticationSession) authTokenFallbackUsername(staged stagedCredentials) string {
+	if staged.username != "" {
+		return staged.username
+	}
+	a.access.Lock()
+	defer a.access.Unlock()
+	return a.sentUsername
+}
+
 func (a *clientAuthenticationSession) loadStagedCredentials() stagedCredentials {
 	a.access.Lock()
 	defer a.access.Unlock()
 	return a.staged
+}
+
+func (a *clientAuthenticationSession) purgeStagedCredentials() {
+	a.access.Lock()
+	a.staged = stagedCredentials{}
+	a.access.Unlock()
 }
 
 func (a *clientAuthenticationSession) stageCredentials(username string, password string, interactive bool) {
@@ -96,16 +122,33 @@ func (a *clientAuthenticationSession) stageCredentials(username string, password
 // queries the credentials only while neither auth_user_pass nor auth_token is
 // defined, so an answered challenge is asked for exactly once.
 func (a *clientAuthenticationSession) acquireSessionCredentials(ctx context.Context, options ClientAuthenticationOptions, previous TunnelConfiguration) error {
-	if a.loadStagedCredentials().defined {
+	staged := a.loadStagedCredentials()
+	if staged.defined {
 		return nil
 	}
-	_, _, tokenDefined := resolveAuthTokenCredentials(options, previous, "")
+	_, _, tokenDefined := resolveAuthTokenCredentials(options, previous, a.authTokenFallbackUsername(staged))
 	if tokenDefined {
 		return nil
 	}
 	username, password := options.Username, options.Password
 	if options.StaticChallenge == "" {
-		a.stageCredentials(username, password, false)
+		if !options.QueryCredentials {
+			a.stageCredentials(username, password, false)
+			return nil
+		}
+		// Upstream get_user_pass_cr (misc.c) queries an --auth-user-pass without
+		// inline credentials and uses the answer as given.
+		response, err := a.awaitChallengeResponse(ctx, Challenge{
+			Kind:     ChallengeCredentials,
+			Username: username,
+		})
+		if err != nil {
+			return err
+		}
+		if response.Username != "" {
+			username = response.Username
+		}
+		a.stageCredentials(username, response.Password, true)
 		return nil
 	}
 	challenge := Challenge{
@@ -159,6 +202,9 @@ func (a *clientAuthenticationSession) interceptAuthChallenge(ctx context.Context
 		return false, nil
 	}
 	rejectedUsername := a.staged.username
+	if rejectedUsername == "" {
+		rejectedUsername = a.sentUsername
+	}
 	a.staged = stagedCredentials{}
 	if a.sentInteractiveCredentials {
 		a.previousAuthenticationError = reason
